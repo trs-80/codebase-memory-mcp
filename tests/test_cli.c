@@ -22,6 +22,7 @@
 #include <daemon/version_cohort.h>
 #include <foundation/constants.h>
 #include <foundation/platform.h>
+#include <foundation/sha256.h>
 #include <mcp/mcp.h>
 #include <foundation/yaml.h>
 #include <store/store.h>
@@ -12730,6 +12731,59 @@ TEST(cli_sha256_file_matches_known_vector) {
     PASS();
 }
 
+/* cbm_sha256_update compresses whole 64-byte blocks straight out of the
+ * caller's buffer and buffers only the remainder, so the digest must not depend
+ * on how the caller splits the message. The vectors above cannot see that: all
+ * three are single-shot and at most 56 bytes, so none exercises a partial block
+ * carried across two calls. Chunk one multi-block message every possible way
+ * instead — every split, including those landing either side of a 64-byte
+ * boundary, has to agree with the unsplit digest. */
+TEST(cli_sha256_update_is_independent_of_chunking) {
+    enum { MSG_LEN = 300 }; /* 4 whole blocks + a 44-byte tail */
+    uint8_t msg[MSG_LEN];
+    for (int i = 0; i < MSG_LEN; i++) {
+        msg[i] = (uint8_t)(i * 7 + (i >> 3));
+    }
+
+    uint8_t want[CBM_SHA256_DIGEST_LEN];
+    cbm_sha256_ctx one;
+    cbm_sha256_init(&one);
+    cbm_sha256_update(&one, msg, MSG_LEN);
+    cbm_sha256_final(&one, want);
+
+    for (size_t chunk = 1; chunk <= MSG_LEN; chunk++) {
+        uint8_t got[CBM_SHA256_DIGEST_LEN];
+        cbm_sha256_ctx c;
+        cbm_sha256_init(&c);
+        for (size_t off = 0; off < MSG_LEN; off += chunk) {
+            size_t n = (size_t)MSG_LEN - off < chunk ? (size_t)MSG_LEN - off : chunk;
+            cbm_sha256_update(&c, msg + off, n);
+        }
+        cbm_sha256_final(&c, got);
+        if (memcmp(got, want, sizeof(want)) != 0) {
+            /* Name the split that broke it — "some chunk size fails" would send
+             * the reader back to bisect by hand. */
+            char why[96];
+            snprintf(why, sizeof(why), "digest changed when fed in chunks of %zu bytes", chunk);
+            FAIL(why);
+        }
+    }
+
+    /* A zero-length update — NULL included, per the HMAC contract in sha256.h —
+     * must be inert rather than disturbing a partial block. */
+    uint8_t got[CBM_SHA256_DIGEST_LEN];
+    cbm_sha256_ctx c;
+    cbm_sha256_init(&c);
+    cbm_sha256_update(&c, NULL, 0);
+    cbm_sha256_update(&c, msg, 100); /* leaves 36 bytes buffered */
+    cbm_sha256_update(&c, NULL, 0);
+    cbm_sha256_update(&c, msg + 100, MSG_LEN - 100);
+    cbm_sha256_update(&c, NULL, 0);
+    cbm_sha256_final(&c, got);
+    ASSERT(memcmp(got, want, sizeof(want)) == 0);
+    PASS();
+}
+
 /* #1544: v0.10.2 deleted the ui/standard chooser AND the flags that drove it,
  * so `update --ui` — a command people had in scripts and aliases — started
  * failing with "unknown update option". Retiring a choice is fine; breaking the
@@ -13003,6 +13057,7 @@ SUITE(cli) {
     RUN_TEST(cli_progress_sink_accepts_worker_json_logs);
     RUN_TEST(cli_progress_sink_serializes_concurrent_callbacks);
     RUN_TEST(cli_sha256_file_matches_known_vector);
+    RUN_TEST(cli_sha256_update_is_independent_of_chunking);
     RUN_TEST(cli_checksum_manifest_requires_exact_filename_and_accepts_star);
     RUN_TEST(cli_checksum_manifest_rejects_invalid_missing_and_conflicting_digest);
     RUN_TEST(cli_checksum_manifest_rejects_oversized_input);
