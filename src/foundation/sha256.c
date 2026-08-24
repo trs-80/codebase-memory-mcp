@@ -74,14 +74,47 @@ void cbm_sha256_init(cbm_sha256_ctx *c) {
 }
 
 void cbm_sha256_update(cbm_sha256_ctx *c, const void *data, size_t len) {
+    /* A NULL pointer with a zero length is a documented input (see the HMAC
+     * contract in sha256.h). Return before any memcpy: memcpy(dst, NULL, 0) is
+     * undefined behavior and UBSan flags it, even though it copies nothing. */
+    if (len == 0) {
+        return;
+    }
     const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i < len; i++) {
-        c->buf[c->buflen++] = p[i];
+
+    /* Top up a partial block first, so the bulk loop below only ever sees
+     * whole blocks. */
+    if (c->buflen) {
+        size_t need = 64 - c->buflen;
+        size_t take = len < need ? len : need;
+        memcpy(c->buf + c->buflen, p, take);
+        c->buflen += take;
+        p += take;
+        len -= take;
         if (c->buflen == 64) {
             sha256_transform(c, c->buf);
             c->bitlen += 512;
             c->buflen = 0;
         }
+    }
+
+    /* Compress whole blocks straight out of the caller's buffer. The previous
+     * form copied one byte at a time into c->buf and tested for a full block on
+     * every byte, which cost more than the compression it was feeding: on a
+     * 304 MB image that is 304M branch-and-store iterations, and it profiled at
+     * 20.4% of total time against sha256_transform's 79.5%. sha256_transform
+     * reads its input bytewise, so `p` carries no alignment requirement. */
+    while (len >= 64) {
+        sha256_transform(c, p);
+        c->bitlen += 512;
+        p += 64;
+        len -= 64;
+    }
+
+    /* Buffer the tail. c->buflen is necessarily 0 here whenever len > 0. */
+    if (len) {
+        memcpy(c->buf + c->buflen, p, len);
+        c->buflen += len;
     }
 }
 
