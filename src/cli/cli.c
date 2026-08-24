@@ -1400,7 +1400,8 @@ static const char codex_instructions_content[] =
     "- `query_graph` — run Cypher queries for complex patterns\n"
     "- `get_architecture` — high-level project summary\n"
     "\n"
-    "Always prefer graph tools over grep for code discovery.\n";
+    "Prefer graph tools for structural code discovery — symbols, callers, callees,\n"
+    "architecture. Use grep for literal text and non-code files.\n";
 
 /* Old skill names — cleaned up during install to remove stale directories. */
 static const char *old_skill_names[] = {
@@ -2889,7 +2890,9 @@ static const char agent_instructions_content[] =
     "## Codebase Knowledge Graph (codebase-memory-mcp)\n"
     "\n"
     "This project uses codebase-memory-mcp to maintain a knowledge graph of the codebase.\n"
-    "ALWAYS prefer MCP graph tools over grep/glob/file-search for code discovery.\n"
+    "Prefer MCP graph tools for structural code discovery — symbols, callers, callees,\n"
+    "architecture. Use search_code or grep/glob for literal text and non-code files; see\n"
+    "the fallback rules below.\n"
     "\n"
     "### Priority Order\n"
     "1. `search_graph` — find functions, classes, routes, variables by pattern\n"
@@ -3296,7 +3299,9 @@ static const char aider_instructions_content[] =
     "\n"
     "This project uses codebase-memory-mcp to maintain a knowledge graph of the codebase.\n"
     "Aider has no MCP support, so invoke the graph through the CLI (e.g. via /run).\n"
-    "ALWAYS prefer these commands over grep/glob/file-search for code discovery.\n"
+    "Prefer these commands for structural code discovery — symbols, callers, callees,\n"
+    "architecture. Use grep/glob for literal text and non-code files; see the fallback\n"
+    "rules below.\n"
     "\n"
     "## Priority Order (CLI form)\n"
     "1. Find functions/classes/routes:\n"

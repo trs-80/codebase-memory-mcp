@@ -2406,6 +2406,12 @@ TEST(cli_codex_instructions) {
     ASSERT_NOT_NULL(instr);
     ASSERT(strstr(instr, "Codebase Knowledge Graph") != NULL);
     ASSERT(strstr(instr, "trace_path") != NULL);
+    /* This is a standalone template, not a view of the shared one, so the
+     * scoping applied there has to be pinned here separately. */
+    ASSERT_NULL(strstr(instr, "ALWAYS prefer"));
+    ASSERT_NULL(strstr(instr, "Always prefer"));
+    ASSERT(strstr(instr, "Prefer graph tools for structural code discovery") != NULL);
+    ASSERT(strstr(instr, "Use grep for literal text and non-code files") != NULL);
     PASS();
 }
 
@@ -11104,6 +11110,51 @@ TEST(cli_agent_instructions_content) {
     PASS();
 }
 
+/* The installed instructions used to open with "ALWAYS prefer MCP graph tools
+ * over grep/glob/file-search for code discovery", which the same document then
+ * contradicts three sections later under "When to fall back to grep/glob". An
+ * absolute the surrounding text immediately qualifies gives the model no usable
+ * rule, and it overstates scope: the graph answers structural questions, not
+ * literal-text ones. Keep the preference, bounded to what the graph can actually
+ * answer, matching the MCP server's own tool-selection instructions. */
+TEST(cli_agent_instructions_scope_graph_preference) {
+    const char *instr = cbm_get_agent_instructions();
+    ASSERT_NOT_NULL(instr);
+    /* No unqualified absolute for the fallback section to contradict. The
+     * guard is spelling-independent so a re-cased "Always prefer" cannot
+     * reintroduce the same rule past it. */
+    ASSERT_NULL(strstr(instr, "ALWAYS prefer"));
+    ASSERT_NULL(strstr(instr, "Always prefer"));
+    /* The preference survives, scoped to structural discovery... */
+    ASSERT(strstr(instr, "Prefer MCP graph tools for structural code discovery") != NULL);
+    /* ...and the complement is stated rather than left implicit, naming the
+     * server's own literal-search tool alongside grep/glob so the file agrees
+     * with SKILL.md and the MCP server instructions instead of steering the
+     * model off search_code. */
+    ASSERT(strstr(instr, "Use search_code or grep/glob for literal text and non-code files") !=
+           NULL);
+    /* The section it has to stay consistent with, pinned at its exact heading
+     * depth (see the Aider test for why the leading newline matters). */
+    ASSERT(strstr(instr, "\n### When to fall back to grep/glob") != NULL);
+    PASS();
+}
+
+/* Same scoping for the Aider CLI variant, which is a separate template (#1032). */
+TEST(cli_aider_instructions_scope_graph_preference) {
+    const char *content = cbm_get_aider_instructions();
+    ASSERT_NOT_NULL(content);
+    ASSERT_NULL(strstr(content, "ALWAYS prefer"));
+    ASSERT_NULL(strstr(content, "Always prefer"));
+    ASSERT(strstr(content, "Prefer these commands for structural code discovery") != NULL);
+    ASSERT(strstr(content, "Use grep/glob for literal text and non-code files") != NULL);
+    /* This variant heads its fallback section with "##", so pin the heading it
+     * points at rather than assuming the shared template's "###" depth. The
+     * leading newline is what makes that discriminating: without it the needle
+     * also matches inside a "###" heading. */
+    ASSERT(strstr(content, "\n## When to fall back to grep/glob") != NULL);
+    PASS();
+}
+
 TEST(cli_qwen_windows_hook_command_uses_powershell_schema) {
     char command[1024];
     char shell[32];
@@ -13262,6 +13313,8 @@ SUITE(cli) {
     RUN_TEST(cli_upsert_instructions_no_duplicate);
     RUN_TEST(cli_remove_instructions);
     RUN_TEST(cli_agent_instructions_content);
+    RUN_TEST(cli_agent_instructions_scope_graph_preference);
+    RUN_TEST(cli_aider_instructions_scope_graph_preference);
     RUN_TEST(cli_qwen_windows_hook_command_uses_powershell_schema);
     RUN_TEST(cli_windows_optional_hooks_require_a_documented_shell);
     RUN_TEST(cli_installed_skill_limits_match_server_contract);
