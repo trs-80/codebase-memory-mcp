@@ -12784,6 +12784,52 @@ TEST(cli_sha256_update_is_independent_of_chunking) {
     PASS();
 }
 
+/* Hash a buffer in a single update and compare to expected hex. */
+static int sha256_hex_ok(const void *data, size_t len, const char *expected) {
+    char out[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(data, len, out);
+    return strcmp(out, expected) == 0;
+}
+
+/* Neither test above can see a fault in the whole-block bulk loop. The NIST
+ * vectors stop at 56 bytes, so cbm_sha256_update never reaches `while (len >=
+ * 64)` at all; the chunking test does reach it but compares the implementation
+ * against itself, and a compression step that is wrong the same way on every
+ * block agrees with itself at every chunk size. That gap is exactly where a
+ * hardware or hand-unrolled compression path would fail undetected.
+ *
+ * These are independent known answers over inputs long enough that the bulk
+ * loop, not the partial-block path, does the work. */
+TEST(cli_sha256_bulk_blocks_match_known_vectors) {
+    enum { PATTERN_LEN = 1000 };
+    uint8_t msg[PATTERN_LEN];
+    for (int i = 0; i < PATTERN_LEN; i++) {
+        msg[i] = (uint8_t)(i * 7 + (i >> 3));
+    }
+
+    /* Exactly one whole block through the bulk loop; padding takes a second. */
+    ASSERT_TRUE(
+        sha256_hex_ok(msg, 64, "69178dbd4c8d6b8b043045f593017bad8f5caeb21dd0f25e98aa4a90763f7968"));
+    /* Two whole blocks, so a fault carried between blocks shows. */
+    ASSERT_TRUE(sha256_hex_ok(msg, 128,
+                              "a454bcec28d7e949178c150c2e5dd8e538c422767fa28670aaa6f166c7747581"));
+    /* 15 whole blocks plus a 40-byte tail. */
+    ASSERT_TRUE(sha256_hex_ok(msg, 1000,
+                              "8904ff7ad80f2f67e9d66239879a9b351be7b5c0142cc87447b6b2042ebdec45"));
+
+    /* FIPS 180-4, one million 'a': 15625 blocks — long enough that a per-block
+     * fault, or bit-length accounting that overflows past 2^16 bits, shows up. */
+    enum { MILLION = 1000000 };
+    uint8_t *big = (uint8_t *)malloc(MILLION);
+    ASSERT(big != NULL);
+    memset(big, 'a', MILLION);
+    int ok = sha256_hex_ok(big, MILLION,
+                           "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+    free(big);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* #1544: v0.10.2 deleted the ui/standard chooser AND the flags that drove it,
  * so `update --ui` — a command people had in scripts and aliases — started
  * failing with "unknown update option". Retiring a choice is fine; breaking the
@@ -13058,6 +13104,7 @@ SUITE(cli) {
     RUN_TEST(cli_progress_sink_serializes_concurrent_callbacks);
     RUN_TEST(cli_sha256_file_matches_known_vector);
     RUN_TEST(cli_sha256_update_is_independent_of_chunking);
+    RUN_TEST(cli_sha256_bulk_blocks_match_known_vectors);
     RUN_TEST(cli_checksum_manifest_requires_exact_filename_and_accepts_star);
     RUN_TEST(cli_checksum_manifest_rejects_invalid_missing_and_conflicting_digest);
     RUN_TEST(cli_checksum_manifest_rejects_oversized_input);
