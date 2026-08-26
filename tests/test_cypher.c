@@ -1276,6 +1276,45 @@ TEST(cypher_exec_where_regex) {
     PASS();
 }
 
+/* eval_comparison_op compiles the =~ pattern on the row it is evaluating, so
+ * any attempt to hoist that compile out of the per-row path needs a cache, and
+ * the obvious one-entry cache is wrong the moment a query uses two patterns:
+ * whichever compiled first would silently answer for both. Nothing above can
+ * see that — every existing =~ test uses a single pattern.
+ *
+ * Alternate two patterns within one execution, then re-run each alone, so a
+ * cache that ignores the pattern it was built from, or that goes stale between
+ * executions, changes these counts. */
+TEST(cypher_exec_regex_alternating_patterns) {
+    cbm_store_t *s = setup_cypher_store();
+
+    /* Functions are HandleOrder, ValidateOrder, SubmitOrder, LogError. The two
+     * patterns are evaluated in turn on every row that fails the first. */
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(
+        s, "MATCH (f:Function) WHERE f.name =~ \"^Handle.*\" OR f.name =~ \".*Error$\"", "test", 0,
+        &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 2); /* HandleOrder via the first, LogError via the second */
+    cbm_cypher_result_free(&r);
+
+    /* Each pattern alone must still answer for itself, not for its neighbour. */
+    cbm_cypher_result_t r2 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Error$\"", "test", 0, &r2);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r2.row_count, 1); /* LogError */
+    cbm_cypher_result_free(&r2);
+
+    cbm_cypher_result_t r3 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order.*\"", "test", 0, &r3);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r3.row_count, 3); /* HandleOrder, ValidateOrder, SubmitOrder */
+    cbm_cypher_result_free(&r3);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exec_where_contains) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -4009,6 +4048,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_varlength_path_semantics_issue797);
     RUN_TEST(cypher_exec_where_coalesce_issue874);
     RUN_TEST(cypher_exec_where_regex);
+    RUN_TEST(cypher_exec_regex_alternating_patterns);
     RUN_TEST(cypher_exec_where_contains);
     RUN_TEST(cypher_exec_where_starts_with);
     RUN_TEST(cypher_exec_return_properties);

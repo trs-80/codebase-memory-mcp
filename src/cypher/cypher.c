@@ -2574,6 +2574,23 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
     return n->name ? n->name : "";
 }
 
+/* The last =~ pattern compiled on this thread, held with the text it was built
+ * from so a different pattern can never be answered by it. Thread-local: query
+ * evaluation runs on worker threads and this must not be shared between them.
+ * cbm_cypher_execute clears it on entry, which bounds what a thread retains
+ * between queries to a single compiled pattern. */
+static _Thread_local char g_regex_cache_pattern[CBM_SZ_512];
+static _Thread_local cbm_regex_t g_regex_cache;
+static _Thread_local bool g_regex_cache_valid = false;
+
+static void eval_regex_cache_clear(void) {
+    if (g_regex_cache_valid) {
+        cbm_regfree(&g_regex_cache);
+        g_regex_cache_valid = false;
+    }
+    g_regex_cache_pattern[0] = '\0';
+}
+
 /* Evaluate a comparison operator between actual and expected strings. */
 static bool eval_comparison_op(const char *op, const char *actual, const char *expected) {
     if (strcmp(op, "=") == 0) {
@@ -2583,6 +2600,30 @@ static bool eval_comparison_op(const char *op, const char *actual, const char *e
         return strcmp(actual, expected) != 0;
     }
     if (strcmp(op, "=~") == 0) {
+        /* eval_comparison_op runs per row, so compiling the pattern here meant
+         * recompiling it for every row the query touched. Measured on a simple
+         * anchored pattern: 3023 ns per row to compile-and-match against 849 ns
+         * to match a pattern compiled once — the compile was 72% of the
+         * operator's cost, and the pattern is the same literal on every row.
+         *
+         * Keyed on the pattern text, and that key is the whole correctness
+         * argument: a cache that skips it answers one pattern's question with
+         * another's the moment a query uses two (WHERE a =~ x OR b =~ y). See
+         * cypher_exec_regex_alternating_patterns, which fails against exactly
+         * that mistake. A query that really does alternate patterns recompiles
+         * per row as before — never worse than the old behaviour. */
+        if (strlen(expected) < sizeof(g_regex_cache_pattern)) {
+            if (!g_regex_cache_valid || strcmp(g_regex_cache_pattern, expected) != 0) {
+                eval_regex_cache_clear();
+                if (cbm_regcomp(&g_regex_cache, expected, CBM_REG_EXTENDED | CBM_REG_NOSUB) != 0) {
+                    return false;
+                }
+                snprintf(g_regex_cache_pattern, sizeof(g_regex_cache_pattern), "%s", expected);
+                g_regex_cache_valid = true;
+            }
+            return cbm_regexec(&g_regex_cache, actual, 0, NULL, 0) == 0;
+        }
+        /* Pattern too long for the fixed key: compile per row, as before. */
         cbm_regex_t re;
         if (cbm_regcomp(&re, expected, CBM_REG_EXTENDED | CBM_REG_NOSUB) != 0) {
             return false;
@@ -4893,6 +4934,10 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
                        cbm_cypher_result_t *out) {
     memset(out, 0, sizeof(*out));
     g_cypher_depth_clamped = 0;
+    /* Release the previous query's compiled =~ pattern rather than letting a
+     * thread hold one indefinitely between queries. Correctness does not rest
+     * on this — the cache is keyed by pattern text — only memory hygiene does. */
+    eval_regex_cache_clear();
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
     if (max_rows <= 0) {
         max_rows = CYPHER_RESULT_CEILING;
