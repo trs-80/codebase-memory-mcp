@@ -1600,6 +1600,10 @@ struct cbm_mcp_server {
     void *quarantine_test_context;
     cbm_mcp_command_test_hook_fn command_test_hook;
     void *command_test_context;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_mcp_auto_index_count_test_hook_fn auto_index_count_test_hook;
+    void *auto_index_count_test_context;
+#endif
     size_t search_output_limit_override;
     cbm_thread_t autoindex_tid;
     bool autoindex_active; /* true if auto-index thread was started */
@@ -1668,6 +1672,17 @@ void cbm_mcp_server_set_config(cbm_mcp_server_t *srv, struct cbm_config *cfg) {
         srv->config = cfg;
     }
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_mcp_server_set_auto_index_count_test_hook(cbm_mcp_server_t *srv,
+                                                   cbm_mcp_auto_index_count_test_hook_fn hook,
+                                                   void *context) {
+    if (srv) {
+        srv->auto_index_count_test_hook = hook;
+        srv->auto_index_count_test_context = context;
+    }
+}
+#endif
 
 bool cbm_mcp_server_set_session_context(cbm_mcp_server_t *srv, const char *session_root,
                                         const char *allowed_root) {
@@ -7756,7 +7771,7 @@ static bool supervisor_suspect_contains(char **s, int n, const char *rel) {
     return false;
 }
 
-/* Append one quarantine entry "rel\tphase\n" (phase = "crash"|"hang") to the
+/* Append one quarantine entry "rel\tphase\n" (phase = "crash"|"hang"|"error") to the
  * quarantine list. The worker's loader parses this back and reports the skip's
  * phase in skipped[]; a bare "rel" line is still tolerated there (defaults crash). */
 static bool supervisor_append_quarantine(const char *path, const char *rel, const char *phase) {
@@ -7790,7 +7805,7 @@ cbm_mcp_supervised_result_disposition_t cbm_mcp_supervised_result_disposition(
  *   - the worker's own response on a clean first run (the common path);
  *   - after a crash/hang, the response from a clean single-threaded RECOVERY run
  *     that quarantines the culprit file(s) — status="indexed" with them listed in
- *     skipped[] as phase="crash"/"hang", and the good files indexed;
+ *     skipped[] as phase="crash"/"hang"/"error", and the good files indexed;
  *   - a best-effort PARTIAL index (one final quarantine-only run) if the recovery
  *     loop cannot converge but at least one file was quarantined;
  *   - a contained-failure response only if even that cannot produce a clean run.
@@ -7839,7 +7854,7 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
      * (for a hang the oldest still-open file IS the stuck one; for a crash
      * it is the longest-running suspect — the best single deterministic
      * pick). A clean run then indexes the good files and reports the
-     * quarantined ones as phase="crash"/"hang" skips via the ordinary
+     * quarantined ones as phase="crash"/"hang"/"error" skips via the ordinary
      * Stage-2 skip plumbing. The old design re-ran SINGLE-THREADED to keep
      * one exact marker; at scale that fell into the sequential crawl, went
      * quiet, was killed as a hang mid-pass, and the stale marker got FOUR
@@ -7900,13 +7915,34 @@ static char *index_run_supervised(cbm_mcp_server_t *srv, const char *args) {
             cbm_index_worker_result_free(&wr2);
             break; /* good files indexed; quarantined files reported as crash/hang */
         }
-        if (wr2.outcome == CBM_PROC_CRASH || wr2.outcome == CBM_PROC_HANG) {
+        if (wr2.outcome == CBM_PROC_CRASH || wr2.outcome == CBM_PROC_HANG ||
+            wr2.outcome == CBM_PROC_EXIT_NONZERO) {
             last_outcome = wr2.outcome;
             cbm_index_worker_result_free(&wr2);
-            /* crash vs hang: the phase this file is quarantined under and
-             * reported as in skipped[]. A fault signal → "crash"; a
-             * no-progress kill → "hang". */
-            const char *phase = (last_outcome == CBM_PROC_HANG) ? "hang" : "crash";
+            /* crash vs hang vs nonzero-exit: the phase this file is quarantined
+             * under and reported as in skipped[]. A fault signal → "crash"; a
+             * no-progress kill → "hang"; a graceful nonzero exit (e.g. an
+             * internal parse-limit/abort on a pathological file) → "error".
+             * EXIT_NONZERO is attributed via the SAME marker-journal suspect
+             * mechanism as a crash: the two-consecutive-strikes intersection
+             * below still guards against quarantining an innocent file, and a
+             * SYSTEMIC nonzero exit (e.g. a bad arg) produces no recurring
+             * suspect → the intersection is empty → give_up (correct). This
+             * makes a single pathological file skip-and-continue instead of
+             * aborting the whole chunk.
+             *
+             * Note: A deterministic first-file failure (e.g. worker crashing/exiting
+             * on the very first file every run) will progressively quarantine in-flight
+             * files until reaching the culprit. This is an existing property accepted
+             * by the crash/hang path, accepted here as a considered tradeoff. */
+            const char *phase;
+            if (last_outcome == CBM_PROC_HANG) {
+                phase = "hang";
+            } else if (last_outcome == CBM_PROC_EXIT_NONZERO) {
+                phase = "error";
+            } else {
+                phase = "crash";
+            }
             int sus_n = 0;
             char **suspects = supervisor_read_suspects(marker_path, &sus_n);
             (void)remove(marker_path); /* fresh journal for the next re-run */
@@ -8343,6 +8379,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
             srv, doc, root, project_name, repo_path, persistence, p, excluded_dirs, excluded_count,
             file_errors, file_error_count, has_logfile ? logfile_path : NULL);
         yyjson_mut_obj_add_str(doc, root, "status", degraded ? "degraded" : "indexed");
+        if (cbm_pipeline_had_format_migration(p)) {
+            yyjson_mut_obj_add_bool(doc, root, "format_migration", true);
+        }
     } else {
         yyjson_mut_obj_add_str(doc, root, "status", "error");
         yyjson_mut_obj_add_str(doc, root, "hint",
@@ -11624,6 +11663,21 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
         return; /* no session root detected */
     }
 
+    /* Automatic work must honor the same shared workspace boundary as the
+     * explicit index_repository worker. Do this before the existing-DB watcher
+     * branch and before bounded discovery, so a refused session root begins no
+     * automatic observation or indexing. An exact sensitive-root grant remains
+     * the shared policy's authenticated override. */
+    const char *allowed_root =
+        srv->allowed_root_policy_set ? srv->allowed_root : getenv("CBM_ALLOWED_ROOT");
+    char boundary_err[CBM_SZ_1K];
+    if (!cbm_workspace_root_allowed(srv->session_root, cbm_workspace_home_dir(),
+                                    cbm_workspace_cache_dir(), allowed_root, boundary_err,
+                                    sizeof(boundary_err))) {
+        cbm_log_warn("autoindex.skip", "reason", "workspace_boundary", "detail", boundary_err);
+        return;
+    }
+
     /* Check if project already has a DB */
     const char *home = cbm_get_home_dir();
     if (home) {
@@ -11656,6 +11710,11 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
 
     /* Quick tracked-file count check to avoid OOM on massive repos. */
     int file_count = -1;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (srv->auto_index_count_test_hook) {
+        srv->auto_index_count_test_hook(srv->auto_index_count_test_context);
+    }
+#endif
     if (!cbm_mcp_auto_index_within_file_limit(srv->session_root, file_limit, &file_count)) {
         char files[32];
         (void)snprintf(files, sizeof(files), "%d", file_count);
